@@ -3,8 +3,10 @@
 
 """Prepared output ownership at the injected native device boundary."""
 
+import asyncio
 import contextlib
 import threading
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,7 +14,9 @@ import pytest
 
 from aitts.adapters.callback_output import PreparedCallbackOutput
 from aitts.application.audio_device import FakeAudioDevice
-from tests.test_streaming_pipeline import ManualCallbackDevice
+from aitts.playback import SoundDeviceSink
+from aitts.streaming import SpoolingPCMStream
+from tests.test_streaming_pipeline import ManualCallbackDevice, pcm
 
 pytestmark = [
     pytest.mark.medium,
@@ -56,8 +60,6 @@ def test_successive_sessions_reuse_output_and_leave_idle_silence() -> None:
             prepared.prepare()
         assert route.refreshes == 2
     finally:
-        with device.driving():
-            prepared.close()
         with device.driving():
             prepared.close()
 
@@ -113,6 +115,39 @@ def test_renderer_failure_releases_owner_and_outputs_silence() -> None:
     finally:
         with device.driving():
             prepared.close()
+
+
+async def test_prepared_sink_recovers_when_output_device_disconnects_mid_stream(
+    tmp_path: Path,
+) -> None:
+    # Test-Oracle: disconnecting an active output device mid-stream reopens on the new default
+    # and finishes the utterance without failing.
+    device = ManualCallbackDevice()
+    route = FakeAudioDevice(identity="headphones")
+    sink = SoundDeviceSink(device=route, open_callback_stream=device.open)
+    source = SpoolingPCMStream(tmp_path / "clip.wav")
+    source.append(pcm(*([8192] * 960)))
+    source.finish()
+
+    try:
+        sink.prepare_output()
+        sink.start_stream(source, artifact_id="clip")
+        for _ in range(10):
+            block, running = device.block()
+            if running and np.any(block != 0):
+                break
+        route.identity = "built-in-speakers"
+        device.opened.clear()
+        device.finished()
+        assert await asyncio.to_thread(device.opened.wait, 1)
+        with device.driving():
+            natural = await sink.wait()
+        assert natural is True
+        assert sink.error is None
+        assert route.refreshes >= 2
+    finally:
+        with device.driving():
+            sink.close_output()
 
 
 def test_shutdown_prevents_late_output_preparation() -> None:

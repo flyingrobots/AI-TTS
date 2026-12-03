@@ -35,7 +35,7 @@ final class SpeechFailureToastController {
     func update(_ notice: SpeechFailureNotice?) {
         dismissal?.cancel()
         guard let notice else { panel.orderOut(nil); return }
-        panel.contentViewController = NSHostingController(rootView: SpeechFailureToast(
+        let hosting = NSHostingController(rootView: SpeechFailureToast(
             notice: notice,
             dismiss: { [weak self] in self?.state.dismissError() },
             openHistory: { [weak self] in
@@ -43,9 +43,13 @@ final class SpeechFailureToastController {
                 self?.openHistory()
             }
         ))
+        panel.contentViewController = hosting
+        let width: CGFloat = 360
+        let fitting = hosting.sizeThatFits(in: NSSize(width: width, height: 300))
+        let height = min(max(ceil(fitting.height), 84), 200)
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        panel.setFrame(NSRect(x: visible.maxX - 396, y: visible.maxY - 158,
-                              width: 380, height: 142), display: true)
+        panel.setFrame(NSRect(x: visible.maxX - width - 16, y: visible.maxY - height - 16,
+                              width: width, height: height), display: true)
         NSApp.unhideWithoutActivation()
         panel.orderFrontRegardless()
         let hide = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }
@@ -73,7 +77,8 @@ private struct SpeechFailureToast: View {
             Button("View History", action: openHistory).buttonStyle(.borderless)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 }

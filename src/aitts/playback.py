@@ -499,21 +499,13 @@ class SoundDeviceSink:
                 self._stream_underflows = 0
                 finished = threading.Event()
                 reopen = threading.Event()
-
-                factory = (
-                    self._prepared_output.session
-                    if self._prepared_output is not None
-                    else self._open_callback_stream
-                )
-                with factory(
-                    samplerate=24000,
-                    channels=1,
-                    render=self._pcm_render(renderer, reopen),
-                    finished=finished.set,
-                ):
-                    while not finished.wait(0.05):
-                        if self._device_moved_from(self._opened_on):
-                            reopen.set()
+                try:
+                    self._run_callback_pass(renderer, reopen, finished)
+                except Exception:
+                    position = int(renderer.position_frames)
+                    if self._recover_device_change():
+                        continue
+                    raise
                 position = int(renderer.position_frames)
                 self._audio_event(
                     "stream_buffering",
@@ -532,6 +524,27 @@ class SoundDeviceSink:
         finally:
             source.release()
             signal_end()
+
+    def _run_callback_pass(
+        self,
+        renderer: PCMStreamRenderer,
+        reopen: threading.Event,
+        finished: threading.Event,
+    ) -> None:
+        factory = (
+            self._prepared_output.session
+            if self._prepared_output is not None
+            else self._open_callback_stream
+        )
+        with factory(
+            samplerate=24000,
+            channels=1,
+            render=self._pcm_render(renderer, reopen),
+            finished=finished.set,
+        ):
+            while not finished.wait(0.05):
+                if self._device_moved_from(self._opened_on):
+                    reopen.set()
 
     def _pcm_render(
         self, renderer: PCMStreamRenderer, reopen: threading.Event
@@ -573,67 +586,72 @@ class SoundDeviceSink:
         self._device.refresh()
         self._opened_on = self._device.default_output_identity()
         self._stream_underflows = 0
-        with (
-            self._open_stream(samplerate=audio.samplerate, channels=audio.channels) as stream,
-            contextlib.ExitStack() as closing,
-        ):
-            closing.callback(
-                lambda: self._audio_event("stream_closing", underflows=self._stream_underflows)
-            )
-            self._audio_event(
-                "stream_opened",
-                sample_rate=audio.samplerate,
-                channels=audio.channels,
-                output_device=self._opened_on,
-                latency_seconds=getattr(stream, "latency", None),
-                block_frames=self._BLOCK_FRAMES,
-            )
-            # The cue closes itself softly if interrupted, before any speech.
-            self._play_prefix(stream, audio.samplerate, audio.channels)
-            # A clip's own audio begins in silence; a stream opened mid-clip
-            # (resume, device move) would otherwise start at full amplitude.
-            fade_in = self._fade_in_gain(audio) if source_frame > 0 else None
-            faded_in = 0
-            wrote_audio = False
-            moved = False
-            # Latched where the loop breaks: a resume can clear the flag
-            # before the close is chosen, and this stream still ends mid-clip.
-            paused = False
-            while not self._stop_flag.is_set() and source_frame < len(audio):
-                if self._device_moved_from(self._opened_on):
-                    self._audio_event("output_device_changed")
-                    log.info("event=audio_output_device_changed")
-                    moved = True
-                    break
-                if self._pause_flag.is_set():
-                    paused = True
-                    break
-                rate = self._current_rate()
-                remaining = len(audio) - source_frame
-                output_frames = min(
-                    self._BLOCK_FRAMES,
-                    max(1, math.ceil(remaining / rate)),
+        try:
+            with (
+                self._open_stream(samplerate=audio.samplerate, channels=audio.channels) as stream,
+                contextlib.ExitStack() as closing,
+            ):
+                closing.callback(
+                    lambda: self._audio_event("stream_closing", underflows=self._stream_underflows)
                 )
-                block = self._render(audio, source_frame, output_frames, rate)
-                if fade_in is not None and faded_in < len(fade_in):
-                    count = min(len(block), len(fade_in) - faded_in)
-                    block[:count] *= fade_in[faded_in : faded_in + count, None]
-                    faded_in += count
-                wrote_audio = True
-                self._measure_output(block)
-                self._write_output(stream, block)
-                source_frame = min(float(len(audio)), source_frame + output_frames * rate)
-                self._set_position_ms(source_frame / self._samplerate * 1000)
-            interrupted = moved or paused or self._stop_flag.is_set()
-            if interrupted and wrote_audio:
-                # Close from the gain the next frame would have had, so an
-                # unfinished fade-in turns into a fade-out without a jump.
-                opening_gain = (
-                    float(fade_in[faded_in])
-                    if fade_in is not None and faded_in < len(fade_in)
-                    else 1.0
+                self._audio_event(
+                    "stream_opened",
+                    sample_rate=audio.samplerate,
+                    channels=audio.channels,
+                    output_device=self._opened_on,
+                    latency_seconds=getattr(stream, "latency", None),
+                    block_frames=self._BLOCK_FRAMES,
                 )
-                self._write_output(stream, self._soft_close(audio, source_frame, opening_gain))
+                # The cue closes itself softly if interrupted, before any speech.
+                self._play_prefix(stream, audio.samplerate, audio.channels)
+                # A clip's own audio begins in silence; a stream opened mid-clip
+                # (resume, device move) would otherwise start at full amplitude.
+                fade_in = self._fade_in_gain(audio) if source_frame > 0 else None
+                faded_in = 0
+                wrote_audio = False
+                moved = False
+                # Latched where the loop breaks: a resume can clear the flag
+                # before the close is chosen, and this stream still ends mid-clip.
+                paused = False
+                while not self._stop_flag.is_set() and source_frame < len(audio):
+                    if self._device_moved_from(self._opened_on):
+                        self._audio_event("output_device_changed")
+                        log.info("event=audio_output_device_changed")
+                        moved = True
+                        break
+                    if self._pause_flag.is_set():
+                        paused = True
+                        break
+                    rate = self._current_rate()
+                    remaining = len(audio) - source_frame
+                    output_frames = min(
+                        self._BLOCK_FRAMES,
+                        max(1, math.ceil(remaining / rate)),
+                    )
+                    block = self._render(audio, source_frame, output_frames, rate)
+                    if fade_in is not None and faded_in < len(fade_in):
+                        count = min(len(block), len(fade_in) - faded_in)
+                        block[:count] *= fade_in[faded_in : faded_in + count, None]
+                        faded_in += count
+                    wrote_audio = True
+                    self._measure_output(block)
+                    self._write_output(stream, block)
+                    source_frame = min(float(len(audio)), source_frame + output_frames * rate)
+                    self._set_position_ms(source_frame / self._samplerate * 1000)
+                interrupted = moved or paused or self._stop_flag.is_set()
+                if interrupted and wrote_audio:
+                    # Close from the gain the next frame would have had, so an
+                    # unfinished fade-in turns into a fade-out without a jump.
+                    opening_gain = (
+                        float(fade_in[faded_in])
+                        if fade_in is not None and faded_in < len(fade_in)
+                        else 1.0
+                    )
+                    self._write_output(stream, self._soft_close(audio, source_frame, opening_gain))
+        except Exception:
+            if self._recover_device_change():
+                return source_frame
+            raise
         return source_frame
 
     def _fade_in_gain(self, audio: Any) -> Any:  # noqa: ANN401 - soundfile handle in, numpy gain out
@@ -732,6 +750,21 @@ class SoundDeviceSink:
         gain = 0.5 * (1 + np.cos(np.linspace(0.0, math.pi, fade_frames)))
         silence = np.zeros((int(samplerate * self._CLOSE_SILENCE_SECONDS), channels))
         return np.concatenate([gain[:, None] * fade, silence]).astype("float32")
+
+    def _recover_device_change(self) -> bool:
+        """Record a route change and allow reopening when the active output moved."""
+        if self._stop_flag.is_set() or not self._device_changed_from(self._opened_on):
+            return False
+        self._audio_event("output_device_changed")
+        log.info("event=audio_output_device_changed")
+        return True
+
+    def _device_changed_from(self, opened_on: str | None) -> bool:
+        """Whether the OS default output now differs from ``opened_on``."""
+        if opened_on is None:
+            return False
+        current = self._device.default_output_identity()
+        return current is not None and current != opened_on
 
     def _device_moved_from(self, opened_on: str | None) -> bool:
         """Whether the OS default output has moved away from ``opened_on``.
