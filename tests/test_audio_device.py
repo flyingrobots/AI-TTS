@@ -476,6 +476,31 @@ async def test_a_device_that_fails_mid_clip_keeps_the_frames_it_managed(
     assert sink.position_ms() > 0
 
 
+async def test_blocking_stream_recovers_when_output_device_disconnects_mid_write(
+    tone: Path,
+) -> None:
+    # Test-Oracle: a write failure caused by the default output device disappearing reopens
+    # on the new default device and finishes the clip.
+    device = FakeAudioDevice(identity="headphones")
+    streams = RecordingStreams(device)
+
+    def disconnect_after_two_blocks() -> None:
+        if device.identity == "headphones" and streams.frames >= 2 * SoundDeviceSink._BLOCK_FRAMES:
+            device.identity = "built-in-speakers"
+            msg = "PortAudio: device disconnected"
+            raise OSError(msg)
+
+    streams.on_write = disconnect_after_two_blocks
+    sink = SoundDeviceSink(device=device, open_stream=streams)
+
+    sink.start(tone)
+    natural = await sink.wait()
+
+    assert natural is True
+    assert sink.error is None
+    assert [stream.identity for stream in streams.opened] == ["headphones", "built-in-speakers"]
+
+
 async def test_an_unreadable_audio_file_fails_the_clip_rather_than_the_daemon(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
