@@ -6,6 +6,7 @@
 import asyncio
 import contextlib
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -132,10 +133,15 @@ async def test_prepared_sink_recovers_when_output_device_disconnects_mid_stream(
     try:
         sink.prepare_output()
         sink.start_stream(source, artifact_id="clip")
-        for _ in range(10):
+        saw_speech = False
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
             block, running = device.block()
             if running and np.any(block != 0):
+                saw_speech = True
                 break
+            await asyncio.sleep(0.005)
+        assert saw_speech, "active playback never emitted speech before disconnect"
         route.identity = "built-in-speakers"
         device.opened.clear()
         device.finished()
@@ -146,8 +152,11 @@ async def test_prepared_sink_recovers_when_output_device_disconnects_mid_stream(
         assert sink.error is None
         assert route.refreshes >= 2
     finally:
-        with device.driving():
-            sink.close_output()
+        try:
+            with device.driving():
+                sink.close_output()
+        finally:
+            source.release()
 
 
 def test_shutdown_prevents_late_output_preparation() -> None:
